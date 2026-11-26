@@ -1,4 +1,44 @@
-test_setup { from src.openai import create_client, client_responses, parse_stream }
+test_setup { from src.openai import create_client, client_responses, client_stream_responses, parse_stream }
 test "client validates HTTPS and auth" { c:=create_client({"api_key":"secret","transport":func(url,o) { assert_equal(o["_headers"]["Authorization"],"Bearer secret"); return Ok({"_status":200,"_body":"{\"ok\":true}"}) }}); assert_true(client_responses(c,{})["ok"]); assert_true(create_client({"base_url":"http://remote.example"})["validation_error"]!="") }
 test "SSE parser handles response deltas" { p:=parse_stream(["event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"A\"}\n\n","data: {\"type\":\"response.completed\"}\n\n"],""); assert_true(p["ok"]); assert_equal(len(p["events"]),2); assert_false(parse_stream(["data: bad\n\n"],"")["ok"]) }
 test "errors redact key" { c:=create_client({"api_key":"secret","transport":func(url,o) { return Ok({"_status":401,"_body":"{\"error\":{\"message\":\"secret denied\"}}"}) }}); r:=client_responses(c,{}); assert_false(r["ok"]); assert_equal(contains(r["message"],"secret"),0) }
+
+test "native credential and response validation covers custom gateways and wire echoes" {
+    transport := func(url,options) {
+        assert_equal(url,"https://gateway.example:8443/v1/responses")
+        assert_equal(options["redirects"],"none")
+        assert_equal(options["max_response_bytes"],8388608)
+        assert_equal(options["_headers"]["Authorization"],"Bearer fixture-secret")
+        return Ok({"_status":200,"_body":"{\"output_text\":\"fixture-\\u0073ecret\"}","_headers":{"x-fixture-secret":"fixture-secret"}})
+    }
+    base := "https://gateway.example:8443/v1/"
+    assert_equal(create_client({"base_url":base})["api_key"],"")
+    client := create_client({"base_url":base,"api_key":"fixture-secret","transport":transport})
+    result := client_responses(client,{"input":"fixture"})
+    assert_true(result["ok"])
+    assert_equal(result["data"]["output_text"],"[REDACTED]")
+    assert_equal(result["response"]["_headers"]["x-[REDACTED]"],"[REDACTED]")
+    assert_equal(contains(to_json(result),"fixture-secret"),0)
+    for config in [{"base_url":7},{"base_url":"https://gateway.example:65536"},{"base_url":"https://gateway.example/../v1"},{"api_key":"fixture\nvalue"},{"api_key":"fixture","timeout":0}] {
+        config["transport"] := func(url,options) { return Err("unexpected call") }
+        broken := client_responses(create_client(config),{})
+        assert_false(broken["ok"])
+        assert_true(broken["message"] != "unexpected call")
+    }
+}
+
+test "native stream is requested on the wire and protects assembled credential echoes" {
+    transport := func(url,options) {
+        assert_true(parse_json(options["_body"])["stream"])
+        assert_equal(options["_headers"]["Accept"],"text/event-stream")
+        return Ok({"_status":200,"_stream_chunks":[],"_body":"event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"fixture-\"}\r\n\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"secret\"}\r\n\r\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\r\n\r\n"})
+    }
+    client := create_client({"api_key":"fixture-secret","transport":transport})
+    result := client_stream_responses(client,{"input":"fixture"})
+    assert_true(result["ok"])
+    assert_equal(result["events"],[])
+    assert_equal(result["response"]["_body"],"")
+    no_terminal := create_client({"api_key":"fixture-secret","transport":func(url,options) { return Ok({"_status":200,"_body":"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n"}) }})
+    assert_false(client_stream_responses(no_terminal,{})["ok"])
+    assert_false(parse_stream([8],"")["ok"])
+}
