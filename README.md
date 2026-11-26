@@ -8,6 +8,8 @@ Native OpenAI Responses API support for Kujo, with normalized AI SDK integration
 
 ## Install
 
+The current source requires Kujo 1.6.0 or later. The commands below install the published v0.1.2 release.
+
 ```bash
 kujo run /path/to/kennel/kennel.kujo \
   -- add github:kujolang/openai@v0.1.2 \
@@ -38,11 +40,11 @@ The native client preserves Responses output items, built-in tools, reasoning, s
 
 ## AI SDK integration
 
-`openai_provider({"model": "gpt-5.5"})` supplies normalized AI SDK chat and streaming semantics. The existing AI SDK `openai_provider()` remains compatible; this package is the richer native path.
+`openai_provider({"model": "gpt-5.5"})` exposes normalized chat, streaming, tool calls, structured output, and numeric embeddings through the Responses package. Native output items, including reasoning metadata, remain available in the result. [OpenAI Responses API](https://developers.openai.com/api/reference/typescript/resources/responses)
 
 ## Authentication and security
 
-Set `OPENAI_API_KEY`. Remote endpoints require HTTPS; embedded URL credentials, header injection, and credential leakage are rejected.
+Set `OPENAI_API_KEY` for `https://api.openai.com`. Supply a gateway’s own key explicitly when configuring a different HTTPS origin. Both clients disable redirects. The native client caps response bodies at 8 MiB and redacts the configured credential from returned data, errors, and stream receipts.
 
 ## Testing and documentation
 

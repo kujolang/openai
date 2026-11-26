@@ -26,15 +26,15 @@ Responses, streaming parser, model listing, and embeddings. Native output items,
 
 ## Kujo Requirement
 
-Kujo >= 1.0.2.
+The current source requires Kujo 1.6.0 or later.
 
 ## AI SDK Dependency
 
-`github:kujolang/ai-sdk@v1.1.0`.
+Kennel pins AI SDK commit `f3126dded28102f40d0ddecd50a559105c66f905`.
 
 ## Authentication and Security
 
-`OPENAI_API_KEY`, bearer auth, remote HTTPS enforcement, credential-bearing URL rejection, protected headers, redaction, malformed response and stream containment.
+Ambient `OPENAI_API_KEY` is scoped to the OpenAI HTTPS origin. Clients reject credential-bearing URLs, protect bearer headers, and disable redirects. Native data and raw receipts redact the configured key, including JSON-escaped and streamed echoes.
 
 ## Streaming, Tools, Structured Output, Reasoning, Multimodal, Embeddings
 
@@ -42,7 +42,7 @@ Responses SSE is parsed; native request options preserve tools, structured outpu
 
 ## Usage, Finish Reasons, Errors
 
-Reliable input/output usage maps to AI SDK usage; completed maps to stop. Native error payloads are retained subject to redaction.
+Responses usage retains input, output, provider totals, cached input and reasoning counts. Completion, tool calls, and incomplete responses map to normalized finish reasons. Terminal SSE receipts distinguish completion and incomplete output from failure or truncation.
 
 ## AI SDK Driver / Tests
 

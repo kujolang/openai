@@ -1,11 +1,324 @@
-func get(o,k,f) { if type(o)=="dict" && has_key(o,k) { return o[k] }; return f }
-func provider_impl(config) { if type(config)!="dict" { config:={} }; return {"name":"openai","base_url":get(config,"base_url","https://api.openai.com/v1"),"default_model":get(config,"model",""),"api_key_env":"OPENAI_API_KEY","capabilities":{"streaming":true,"tool_calls":true,"structured_output":true,"vision":true,"embeddings":true},"driver":driver()} }
-func describe(p) { return {"id":"openai-native","protocol":"openai-responses","auth":{"mode":"bearer","allow_anonymous":false},"capabilities":p["capabilities"]} }
-func validate(p) { if type(p)!="dict" || get(p,"base_url","")=="" { return {"ok":false,"errors":[{"field":"base_url","message":"OpenAI provider requires a base URL."}]}}; return {"ok":true,"errors":[]} }
-func encode_chat(ctx) { o:=ctx["resolved_options"]; input:=[]; for m in ctx["messages"] { input=push(input,{"role":get(m,"role","user"),"content":get(m,"content","")}) }; body:={"model":get(o,"model",get(ctx["provider"],"default_model","")),"input":input,"stream":get(o,"stream",false)}; for k in ["instructions","tools","tool_choice","response_format","reasoning","include","max_output_tokens","temperature"] { if has_key(o,k) { body[k]:=o[k] } }; return {"url":ctx["provider"]["base_url"]+"/responses","method":"POST","headers":{"Authorization":"Bearer "+ctx["credential"],"Content-Type":"application/json"},"protected_headers":["Authorization","Content-Type"],"body":to_json(body),"stream_mode":get(o,"stream",false)} }
-func decode_chat(ctx) { d:=ctx["data"]; text:=get(d,"output_text",""); u:=get(d,"usage",{}); input:=get(u,"input_tokens",0); output:=get(u,"output_tokens",0); reason:=get(d,"status","completed"); if reason=="completed" { reason:="stop" }; return {"ok":true,"request_id":get(ctx,"request_id",""),"model":get(d,"model",get(ctx,"fallback_model","")),"output_text":text,"finish_reason":reason,"tool_calls":[],"usage":{"input_tokens":input,"output_tokens":output,"total_tokens":input+output},"raw_provider":d} }
-func decode_error(ctx) { d:=ctx["data"]; if type(d)!="dict" || !has_key(d,"error") { return {"ok":false,"matched":false} }; e:=d["error"]; return {"ok":false,"matched":true,"category":"provider","message":get(e,"message","OpenAI request failed"),"provider_code":get(e,"code","openai_error"),"raw_provider":d} }
-func decode_stream(ctx) { p:=parse_stream_impl(get(ctx,"chunks",[]),get(ctx,"body_text","")); if !p["ok"] { return p }; text:=""; for e in p["events"] { if get(e,"type","")=="response.output_text.delta" { text:=text+get(e,"delta","") } }; return {"ok":true,"output_text":text,"finish_reason":"stop","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0},"raw_provider":{"stream_events":p["events"]}} }
-func driver() { return {"contract":"ai-sdk-provider-driver","version":"1.0.0","id":"openai-native","describe":describe,"validate":validate,"encode_chat":encode_chat,"decode_chat":decode_chat,"decode_error":decode_error,"decode_stream":decode_stream} }
-export openai_provider:=provider_impl
-export openai_driver:=driver
+from src.openai import openai_endpoint, openai_base, openai_origin, openai_terminal_response, openai_provider_error, openai_error_message, parse_stream
+
+func get(value,key,fallback) {
+    if type(value) == "dict" && has_key(value,key) { return value[key] }
+    return fallback
+}
+
+func provider_impl(config) {
+    base := openai_endpoint(get(config,"base_url",openai_base))
+    credential_env := ""
+    if openai_origin(base) { credential_env = "OPENAI_API_KEY" }
+    return {
+        "name":"openai","base_url":base,"default_model":get(config,"model",""),"api_key_env":credential_env,
+        "package_provider":true,"stream_usage":false,
+        "capabilities":{"streaming":true,"tool_calls":true,"structured_output":true,"json_mode":true,"json_schema":true,"vision":true,"reasoning":true,"embeddings":true},
+        "driver":driver(),
+    }
+}
+
+func describe(provider) {
+    return {
+        "id":"openai-native","protocol":"openai-responses",
+        "auth":{"mode":"bearer","allow_anonymous":false},"capabilities":provider["capabilities"],
+    }
+}
+
+func validate(provider,endpoint,field) {
+    if endpoint(field(provider,"base_url","")) == "" {
+        return {"ok":false,"errors":[{"field":"base_url","message":"OpenAI base URL must be HTTPS."}]}
+    }
+    return {"ok":true,"errors":[]}
+}
+
+func input_content(content,field) {
+    if type(content) != "array" { return content }
+    result := range(0,len(content))
+    for index in range(0,len(content)) {
+        part := content[index]
+        kind := field(part,"type","")
+        if kind == "text" {
+            part = {"type":"input_text","text":field(part,"text","")}
+        } else if kind == "image_url" {
+            image := field(part,"image_url",{})
+            part = {"type":"input_image","image_url":field(image,"url",""),"detail":field(image,"detail","auto")}
+        }
+        result[index] = part
+    }
+    return result
+}
+
+func input_items(messages,field,encode_content) {
+    groups := range(0,len(messages))
+    for index in range(0,len(messages)) {
+        message := messages[index]
+        if type(message) != "dict" { return null }
+        if field(message,"type","") != "" {
+            groups[index] = [message]
+            continue
+        }
+        role := field(message,"role","user")
+        content := field(message,"content","")
+        if role == "tool" {
+            groups[index] = [{"type":"function_call_output","call_id":field(message,"tool_call_id",""),"output":content}]
+            continue
+        }
+        items := []
+        if content != null && content != "" { items = [{"role":role,"content":encode_content(content,field)}] }
+        calls := field(message,"tool_calls",[])
+        if type(calls) == "array" {
+            for call in calls {
+                function := field(call,"function",{})
+                arguments := field(function,"arguments","")
+                if type(arguments) != "string" { arguments = to_json(arguments) }
+                items = push(items,{
+                    "type":"function_call","call_id":field(call,"id",""),
+                    "name":field(function,"name",""),"arguments":arguments,
+                })
+            }
+        }
+        if len(items) == 0 { items = [{"role":role,"content":""}] }
+        groups[index] = items
+    }
+    return flatten(groups)
+}
+
+func responses_tools(tools,field) {
+    if type(tools) != "array" { return tools }
+    result := range(0,len(tools))
+    for index in range(0,len(tools)) {
+        tool := tools[index]
+        if field(tool,"type","") == "function" && type(field(tool,"function",null)) == "dict" {
+            function := tool["function"]
+            function["type"] := "function"
+            tool = function
+        }
+        result[index] = tool
+    }
+    return result
+}
+
+func request_descriptor(context,path,payload,stream) {
+    headers := {"Authorization":"Bearer "+context["credential"],"Content-Type":"application/json"}
+    if stream { headers["Accept"] := "text/event-stream" }
+    return {
+        "url":context["provider"]["base_url"]+path,"method":"POST","headers":headers,
+        "protected_headers":["Authorization","Content-Type"],"body":to_json(payload),"stream_mode":stream,
+    }
+}
+
+func encode_chat(context,field,to_items,encode_content,to_tools,descriptor) {
+    resolved := context["resolved_options"]
+    options := field(context,"options",{})
+    prepared := field(context,"payload",{})
+    input := to_items(field(prepared,"messages",context["messages"]),field,encode_content)
+    if input == null { return null }
+    payload := {
+        "model":field(prepared,"model",field(resolved,"model",context["provider"]["default_model"])),
+        "input":input,"stream":field(prepared,"stream",field(resolved,"stream",false)),
+    }
+    for key in [
+        "instructions","tools","tool_choice","reasoning","include","temperature","top_p","parallel_tool_calls",
+        "store","previous_response_id","conversation","truncation","metadata","service_tier","max_tool_calls",
+        "prompt","prompt_cache_key","safety_identifier",
+    ] {
+        if has_key(options,key) { payload[key] := options[key] }
+        else if has_key(prepared,key) { payload[key] := prepared[key] }
+        else if has_key(resolved,key) { payload[key] := resolved[key] }
+    }
+    if has_key(payload,"tools") { payload["tools"] = to_tools(payload["tools"],field) }
+    choice := field(payload,"tool_choice",null)
+    if field(choice,"type","") == "function" && type(field(choice,"function",null)) == "dict" {
+        payload["tool_choice"] = {"type":"function","name":field(choice["function"],"name","")}
+    }
+    text := field(options,"text",field(resolved,"text",{}))
+    if type(text) != "dict" { return null }
+    if has_key(text,"format") == 0 {
+        format := field(prepared,"response_format",field(options,"response_format",field(resolved,"response_format",{})))
+        if field(format,"type","") == "json_object" { text["format"] := {"type":"json_object"} }
+        if field(format,"type","") == "json_schema" {
+            schema := field(format,"json_schema",null)
+            if type(schema) != "dict" { return null }
+            schema["type"] := "json_schema"
+            text["format"] := schema
+        }
+    }
+    if len(keys(text)) > 0 { payload["text"] := text }
+    maximum := field(prepared,"max_tokens",field(resolved,"max_tokens",null))
+    output_tokens := field(options,"max_output_tokens",field(resolved,"max_output_tokens",maximum))
+    if type(maximum) == "int" && maximum > 0 && (type(output_tokens) != "int" || output_tokens <= 0 || output_tokens > maximum) {
+        output_tokens = maximum
+    }
+    if type(output_tokens) == "int" && output_tokens > 0 { payload["max_output_tokens"] := output_tokens }
+    return descriptor(context,"/responses",payload,payload["stream"])
+}
+
+func token_count(value) {
+    if type(value) == "int" && value >= 0 && value <= 2147483647 { return value }
+    return 0
+}
+
+func usage(data,field,count) {
+    raw := field(data,"usage",{})
+    input := count(field(raw,"input_tokens",field(raw,"prompt_tokens",0)))
+    output := count(field(raw,"output_tokens",0))
+    total := count(field(raw,"total_tokens",null))
+    if total == 0 { total = input+output }
+    result := {"input_tokens":input,"output_tokens":output,"total_tokens":total}
+    cached := field(field(raw,"input_tokens_details",{}),"cached_tokens",null)
+    reasoning := field(field(raw,"output_tokens_details",{}),"reasoning_tokens",null)
+    if type(cached) == "int" && cached >= 0 { result["cached_input_tokens"] := cached }
+    if type(reasoning) == "int" && reasoning >= 0 { result["reasoning_tokens"] := reasoning }
+    return result
+}
+
+func response_output(data,field) {
+    parts := []
+    tools := []
+    output := field(data,"output",[])
+    if type(output) != "array" { output = [] }
+    for item in output {
+        kind := field(item,"type","")
+        if kind == "message" {
+            content := field(item,"content",[])
+            if type(content) != "array" { continue }
+            for part in content {
+                text := field(part,"text",null)
+                if field(part,"type","") == "output_text" && type(text) == "string" { parts = push(parts,text) }
+            }
+        } else if kind == "function_call" {
+            tools = push(tools,{
+                "id":field(item,"call_id",field(item,"id","")),"type":"function",
+                "function":{"name":field(item,"name",""),"arguments":field(item,"arguments","")},
+            })
+        }
+    }
+    text := field(data,"output_text","")
+    if len(parts) > 0 { text = join(parts,"") }
+    if type(text) != "string" { text = "" }
+    return {"text":text,"tools":tools}
+}
+
+func decode_chat(context,field,failed,output_for,account,count) {
+    data := field(context,"data",null)
+    if type(data) != "dict" || failed(data) { return {"ok":false} }
+    if type(field(data,"output",null)) != "array" && type(field(data,"output_text",null)) != "string" { return {"ok":false} }
+    status := field(data,"status","completed")
+    if status != "completed" && status != "incomplete" { return {"ok":false} }
+    output := output_for(data,field)
+    finish := "stop"
+    if len(output["tools"]) > 0 { finish = "tool_calls" }
+    if status == "incomplete" {
+        finish = field(field(data,"incomplete_details",{}),"reason","incomplete")
+        if finish == "max_output_tokens" { finish = "length" }
+    }
+    return {
+        "ok":true,"request_id":field(data,"id",field(context,"request_id","")),"model":field(data,"model",field(context,"fallback_model","")),
+        "output_text":output["text"],"finish_reason":finish,"tool_calls":output["tools"],
+        "usage":account(data,field,count),"raw_provider":data,
+    }
+}
+
+func decode_error(context,field,failed,message_for) {
+    data := field(context,"data",null)
+    if !failed(data) { return {"ok":false,"matched":false} }
+    status := field(context,"status_code",0)
+    category := "provider"
+    if status == 401 || status == 403 { category = "auth" }
+    return {
+        "ok":false,"matched":true,"category":category,"message":message_for(data),
+        "provider_code":field(field(data,"error",{}),"code","openai_error"),"raw_provider":data,
+    }
+}
+
+func decode_stream(context,field,parse,terminal_for,chat_decoder,failed,output_for,account,count) {
+    parsed := parse(field(context,"chunks",[]),field(context,"body_text",""))
+    if !parsed["ok"] { return {"ok":false} }
+    events := parsed["events"]
+    terminal := terminal_for(events,field)
+    if !terminal["ok"] { return {"ok":false} }
+    data := terminal["data"]
+    parts := range(0,len(events))
+    for index in range(0,len(events)) {
+        part := field(events[index],"delta",null)
+        parts[index] = ""
+        if field(events[index],"type","") == "response.output_text.delta" && type(part) == "string" { parts[index] = part }
+    }
+    original_output := output_for(data,field)
+    if original_output["text"] == "" { data["output_text"] := join(parts,"") }
+    result := chat_decoder({"data":data,"fallback_model":field(context,"fallback_model","")},field,failed,output_for,account,count)
+    if result["ok"] { result["raw_provider"] = {"response":terminal["data"],"stream_events":events} }
+    return result
+}
+
+func encode_embeddings(context,field,descriptor) {
+    options := field(context,"options",{})
+    resolved := context["resolved_options"]
+    prepared := field(context,"payload",{})
+    payload := {"model":field(prepared,"model",resolved["model"]),"input":context["input"]}
+    for key in ["dimensions","encoding_format","user"] {
+        if has_key(options,key) { payload[key] := options[key] }
+        else if has_key(prepared,key) { payload[key] := prepared[key] }
+        else if has_key(resolved,key) { payload[key] := resolved[key] }
+    }
+    if field(payload,"encoding_format","float") != "float" { return null }
+    return descriptor(context,"/embeddings",payload,false)
+}
+
+func decode_embeddings(context,field,account,count) {
+    data := field(context,"data",null)
+    rows := field(data,"data",null)
+    if type(rows) != "array" || len(rows) == 0 { return {"ok":false} }
+    vectors := range(0,len(rows))
+    width := 0
+    seen := {}
+    for offset in range(0,len(rows)) {
+        row := rows[offset]
+        index := field(row,"index",offset)
+        vector := field(row,"embedding",null)
+        if type(index) != "int" || index < 0 || index >= len(rows) || has_key(seen,to_string(index)) { return {"ok":false} }
+        if type(vector) != "array" || len(vector) == 0 { return {"ok":false} }
+        if offset == 0 { width = len(vector) }
+        if len(vector) != width { return {"ok":false} }
+        for number in vector {
+            if (type(number) != "int" && type(number) != "float") || number-number != 0 { return {"ok":false} }
+        }
+        seen[to_string(index)] := true
+        vectors[index] = {"index":index,"vector":vector}
+    }
+    return {"ok":true,"model":field(data,"model",field(context,"fallback_model","")),"embeddings":vectors,"usage":account(data,field,count),"raw_provider":data}
+}
+
+func driver() {
+    field := get
+    endpoint := openai_endpoint
+    parse := parse_stream
+    terminal_for := openai_terminal_response
+    failed := openai_provider_error
+    message_for := openai_error_message
+    output_for := response_output
+    account := usage
+    count := token_count
+    validate_provider := validate
+    to_items := input_items
+    encode_content := input_content
+    to_tools := responses_tools
+    descriptor := request_descriptor
+    chat_encoder := encode_chat
+    embedding_encoder := encode_embeddings
+    chat_decoder := decode_chat
+    error_decoder := decode_error
+    stream_decoder := decode_stream
+    embedding_decoder := decode_embeddings
+    return {
+        "contract":"ai-sdk-provider-driver","version":"1.0.0","id":"openai-native",
+        "describe":describe,"validate":func(provider) { return validate_provider(provider,endpoint,field) },
+        "encode_chat":func(context) { return chat_encoder(context,field,to_items,encode_content,to_tools,descriptor) },"decode_chat":func(context) { return chat_decoder(context,field,failed,output_for,account,count) },
+        "decode_error":func(context) { return error_decoder(context,field,failed,message_for) },
+        "decode_stream":func(context) { return stream_decoder(context,field,parse,terminal_for,chat_decoder,failed,output_for,account,count) },
+        "encode_embeddings":func(context) { return embedding_encoder(context,field,descriptor) },"decode_embeddings":func(context) { return embedding_decoder(context,field,account,count) },
+    }
+}
+
+export openai_provider := provider_impl
+export openai_driver := driver
