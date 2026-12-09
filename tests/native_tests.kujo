@@ -42,3 +42,12 @@ test "native stream is requested on the wire and protects assembled credential e
     assert_false(client_stream_responses(no_terminal,{})["ok"])
     assert_false(parse_stream([8],"")["ok"])
 }
+
+test "malformed native transport reply returns a structured failure" {
+    client := create_client({"api_key":"fixture-key","transport":func(url,options) {
+        return {"_status":200,"_body":"{}"}
+    }})
+    result := client_responses(client,{})
+    assert_false(result["ok"])
+    assert_equal(result["message"],"OpenAI transport must return a Result.")
+}
