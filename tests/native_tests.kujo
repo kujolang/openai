@@ -51,3 +51,12 @@ test "malformed native transport reply returns a structured failure" {
     assert_false(result["ok"])
     assert_equal(result["message"],"OpenAI transport must return a Result.")
 }
+
+test "Responses diagnostics preserve unquoted JSON literals" {
+    client := create_client({"api_key":"true","transport":func(url,options) {
+        return Ok({"_status":503,"_body":"{\"retry\":true,\"error\":{\"message\":\"unavailable\"}}"})
+    }})
+    result := client_responses(client,{})
+    assert_false(result["ok"])
+    assert_true(parse_json(result["error_body"])["retry"])
+}
